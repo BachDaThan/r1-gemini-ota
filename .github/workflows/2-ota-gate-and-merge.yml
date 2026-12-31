@@ -49,14 +49,18 @@ jobs:
         id: tests
         run: python3 -m unittest discover -s tests -v
 
-      - name: Schema + SHA3-256 + Security Shield + CRC Gate
+      - name: HLS Invariant + Schema + SHA3-256 + Security Shield + CRC Gate
         id: gate
         run: |
           python3 scripts/ota_immortal_engine.py --verify-only --strict
           python3 - <<'PY'
-          import sys
+          import json, sys
           sys.path.insert(0, "scripts")
           import ota_immortal_engine as eng
+          cfg = json.load(open("youtube-config.json", encoding="utf-8"))
+          violations = eng.check_hls_invariants(cfg)
+          assert not violations, f"[FAIL-CLOSED] HLS invariant: {violations}"
+          assert eng.enforce_hls_invariants(cfg) == cfg
           print("[GATE] PASS", eng.verify_artifacts(eng.ROOT))
           PY
 
@@ -122,16 +126,21 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Full post-merge test + SHA3 + final JSON read
+      - name: Full post-merge HLS invariant + SHA3 + final JSON read
         run: |
           python3 -m unittest discover -s tests -v
           python3 scripts/ota_immortal_engine.py --verify-only --strict
           python3 - <<'PY'
-          import json
+          import json, sys
+          sys.path.insert(0, "scripts")
+          import ota_immortal_engine as eng
           with open("youtube-config.json", encoding="utf-8") as f:
               cfg = json.load(f)
-          assert len(cfg["clients"]) == 4
-          print("[MAIN] JSON OK", cfg["version"], cfg["updated_at"])
+          assert len(cfg["clients"]) == 5
+          violations = eng.check_hls_invariants(cfg)
+          assert not violations, f"[FAIL-CLOSED] HLS invariant: {violations}"
+          assert eng.enforce_hls_invariants(cfg) == cfg
+          print("[MAIN] JSON OK", cfg["version"], cfg["updated_at"], [c["client_name"] for c in cfg["clients"]])
           PY
 
       - name: Auto-revert main on post-merge failure

@@ -43,12 +43,16 @@ jobs:
           set -o pipefail
           python3 scripts/ota_immortal_engine.py 2>&1 | tee /tmp/ota_engine.log
 
-      - name: Verify SHA3-256 + Security Shield
+      - name: Verify HLS Invariants + SHA3-256 + Security Shield
         run: |
           python3 - <<'PY'
-          import sys
+          import json, sys
           sys.path.insert(0, "scripts")
           import ota_immortal_engine as eng
+          cfg = json.load(open("youtube-config.json", encoding="utf-8"))
+          violations = eng.check_hls_invariants(cfg)
+          assert not violations, f"[FAIL-CLOSED] HLS invariant: {violations}"
+          assert eng.enforce_hls_invariants(cfg) == cfg
           print("[SHIELD] PASS", eng.verify_artifacts(eng.ROOT))
           PY
 
