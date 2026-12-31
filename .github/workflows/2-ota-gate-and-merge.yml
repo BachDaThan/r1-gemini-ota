@@ -1,0 +1,145 @@
+name: "2 · OTA Gate, Auto-Merge & Main Verify"
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Verification mode"
+        required: true
+        default: "post-merge-verify"
+        type: choice
+        options:
+          - post-merge-verify
+          - full-gate
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: ota-gate-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  pr-gate:
+    name: "Stage A — PR Test Gate & Auto-Merge"
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          token: ${{ secrets.GH_PAT || github.token }}
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Re-run Hidden Edge-Case Suite (4 Black Swans)
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Schema + SHA3-256 + Security Shield + CRC Gate
+        run: |
+          python3 scripts/ota_immortal_engine.py --verify-only --strict
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, "scripts")
+          import ota_immortal_engine as eng
+          print("[GATE] PASS", eng.verify_artifacts(eng.ROOT))
+          PY
+
+      - name: Auto-merge green OTA PR
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
+          HAS_PAT: ${{ secrets.GH_PAT != '' }}
+        run: |
+          set -euo pipefail
+          PR="${{ github.event.pull_request.number }}"
+          HEAD_REF="${{ github.event.pull_request.head.ref }}"
+          LABELS="$(gh pr view "$PR" --json labels --jq '.labels[].name' 2>/dev/null || true)"
+          if [ "$HEAD_REF" != "ota-auto-sync" ] && ! printf '%s\n' "$LABELS" | grep -qx 'ota-auto-merge'; then
+            echo "[GATE] Green; non-OTA PR requires manual merge."
+            exit 0
+          fi
+          if [ "$HEAD_REF" = "ota-auto-sync" ]; then
+            gh pr merge "$PR" --squash --delete-branch
+          else
+            gh pr merge "$PR" --squash
+          fi
+          if [ "$HAS_PAT" != "true" ]; then
+            gh workflow run 2-ota-gate-and-merge.yml --ref main -f mode=post-merge-verify
+          fi
+
+      - name: Quarantine red PR & open triage issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
+        run: |
+          set -euo pipefail
+          PR="${{ github.event.pull_request.number }}"
+          gh pr close "$PR" --comment "[OTA Gate] Failed test/schema/SHA3/Security Shield gate; main kept clean." || true
+          gh issue create \
+            --title "[OTA Auto-Triage] PR #${PR} failed CI gate" \
+            --body "Automated quarantine: PR #${PR} failed the OTA gate. Inspect workflow run ${{ github.run_id }}."
+
+  main-verify:
+    name: "Stage B — Post-Merge Main Verify & Auto-Revert"
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.mode == 'post-merge-verify')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GH_PAT || github.token }}
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Full post-merge test + SHA3 + final JSON read
+        run: |
+          python3 -m unittest discover -s tests -v
+          python3 scripts/ota_immortal_engine.py --verify-only --strict
+          python3 - <<'PY'
+          import json
+          with open("youtube-config.json", encoding="utf-8") as f:
+              cfg = json.load(f)
+          assert len(cfg["clients"]) == 4
+          print("[MAIN] JSON OK", cfg["version"], cfg["updated_at"])
+          PY
+
+      - name: Auto-revert main on post-merge failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout -B main origin/main
+          if git log -1 --pretty=%s | grep -q '^Revert '; then
+            echo "[MAIN] HEAD is already a revert commit; skipping chained revert."
+            exit 1
+          fi
+          git revert --no-edit HEAD
+          git push origin main
+          gh issue create \
+            --title "[OTA Auto-Triage] Auto-revert on main" \
+            --body "Post-merge verification failed; HEAD was reverted to restore the last safe state. Run ${{ github.run_id }}."
