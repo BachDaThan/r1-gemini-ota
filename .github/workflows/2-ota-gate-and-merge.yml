@@ -20,6 +20,7 @@ permissions:
   contents: write
   pull-requests: write
   issues: write
+  actions: write
 
 concurrency:
   group: ota-gate-${{ github.event_name }}-${{ github.ref }}
@@ -45,9 +46,11 @@ jobs:
           python-version: "3.11"
 
       - name: Re-run Hidden Edge-Case Suite (4 Black Swans)
+        id: tests
         run: python3 -m unittest discover -s tests -v
 
       - name: Schema + SHA3-256 + Security Shield + CRC Gate
+        id: gate
         run: |
           python3 scripts/ota_immortal_engine.py --verify-only --strict
           python3 - <<'PY'
@@ -77,17 +80,24 @@ jobs:
             gh pr merge "$PR" --squash
           fi
           if [ "$HAS_PAT" != "true" ]; then
-            gh workflow run 2-ota-gate-and-merge.yml --ref main -f mode=post-merge-verify
+            if gh workflow run 2-ota-gate-and-merge.yml --ref main -f mode=post-merge-verify; then
+              echo "[GATE] Stage B post-merge verification dispatched."
+            else
+              echo "[GATE] WARNING: could not auto-dispatch Stage B; add GH_PAT secret to enable push-triggered verification."
+            fi
           fi
 
       - name: Quarantine red PR & open triage issue
-        if: failure()
+        if: failure() && (steps.tests.outcome == 'failure' || steps.gate.outcome == 'failure')
         env:
           GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
         run: |
           set -euo pipefail
           PR="${{ github.event.pull_request.number }}"
-          gh pr close "$PR" --comment "[OTA Gate] Failed test/schema/SHA3/Security Shield gate; main kept clean." || true
+          STATE="$(gh pr view "$PR" --json state --jq .state 2>/dev/null || true)"
+          if [ "$STATE" = "OPEN" ]; then
+            gh pr close "$PR" --comment "[OTA Gate] Failed test/schema/SHA3/Security Shield gate; main kept clean." || true
+          fi
           gh issue create \
             --title "[OTA Auto-Triage] PR #${PR} failed CI gate" \
             --body "Automated quarantine: PR #${PR} failed the OTA gate. Inspect workflow run ${{ github.run_id }}."
