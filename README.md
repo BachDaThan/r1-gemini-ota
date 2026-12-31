@@ -90,5 +90,7 @@ python3 scripts/ota_immortal_engine.py --verify-only --strict
 1. **Settings → Actions → General → Workflow permissions:** chọn *Read and write permissions*.
 2. **Settings → Actions → General:** bật **Allow GitHub Actions to create and approve pull requests**.
 3. **Settings → Secrets and variables → Actions:** thêm secret `GH_PAT` (classic token có quyền `repo` + `workflow`)
-   để PR merge kích hoạt được sự kiện `push` hậu kiểm trên `main` (dùng `GITHUB_TOKEN` mặc định sẽ không tự kích hoạt workflow con).
+   để việc merge bằng PAT kích hoạt trực tiếp sự kiện `push` hậu kiểm trên `main`.
+   Nếu chưa có `GH_PAT`, workflow đã cấp `actions: write` và tự dispatch `workflow_dispatch`
+   chế độ `post-merge-verify` ngay sau khi merge, nên Stage B vẫn chạy tự động.
 4. Tạo nhãn `ota-auto-merge` (tùy chọn, engine tự gán khi mở PR).
