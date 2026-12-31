@@ -304,6 +304,14 @@ def check_artifact(cfg: Any, *, label: str) -> list[str]:
 # ---------------------------------------------------------------------------
 # Black Swan 1: player response classification
 # ---------------------------------------------------------------------------
+def safe_reason(body: str) -> str:
+    """Keep probe diagnostics free of secrets, XSS and internal IPs."""
+    sanitized, findings = security_shield(body)
+    if findings:
+        return "response contained security-shielded content"
+    return redact_secrets(sanitized.strip()[:180])
+
+
 def classify_player_response(status_code: int, body: str) -> dict[str, Any]:
     """Distinguish datacenter IP blocks (loss 0) from client rejection (loss 1)."""
     low = body.lower()
@@ -329,14 +337,14 @@ def classify_player_response(status_code: int, body: str) -> dict[str, Any]:
             "classification": "DATACENTER_IP_BLOCKED",
             "loss": 0.0,
             "action": "PRESERVE_CLIENTS",
-            "reason": redact_secrets(body.strip()[:180]),
+            "reason": safe_reason(body),
         }
     if status_code == 400 or any(m in low for m in rejection_markers):
         return {
             "classification": "CLIENT_REJECTED",
             "loss": 1.0,
             "action": "MUTATE_MINOR",
-            "reason": redact_secrets(body.strip()[:180]),
+            "reason": safe_reason(body),
         }
     if status_code == 200:
         return {
@@ -414,6 +422,7 @@ def probe_client(client: dict[str, Any], api_key: str, timeout: float = 2.5) -> 
     except (urllib.error.URLError, OSError, ValueError) as exc:
         result = classify_player_response(0, f"network unavailable: {type(exc).__name__}")
     result["client_name"] = client["client_name"]
+    result["advisory"] = True
     return result
 
 
@@ -977,9 +986,22 @@ def run(args: argparse.Namespace) -> int:
             }
         )
 
-        crc = conformal_risk(events)
-        if not crc["gate_pass"]:
-            raise HardFailure(f"CRC gate blocked: {crc}")
+        crc_with_probes = conformal_risk(events)
+        probe_deferred = False
+        if crc_with_probes["gate_pass"]:
+            crc = crc_with_probes
+        else:
+            # Datacenter probe rejections are advisory: never publish a risky
+            # mutation nor break the sync. Keep the last known-good payload.
+            probe_deferred = True
+            crc = conformal_risk([e for e in events if not e.get("advisory")])
+            candidate = build_config(extracted, previous, today, 0)
+            candidate_text = canonical_json(candidate)
+            issues.extend(check_artifact(candidate, label="deferred-candidate"))
+            if issues:
+                raise HardFailure("; ".join(issues))
+            if not crc["gate_pass"]:
+                raise HardFailure(f"CRC gate blocked: {crc}")
 
         current_text = canonical_json(previous) if previous is not None else ""
         changed = candidate_text != current_text
@@ -1000,6 +1022,8 @@ def run(args: argparse.Namespace) -> int:
             "source": source_label,
             "parser_mode": parser_mode,
             "probe_mode": probe_mode,
+            "probe_deferred": probe_deferred,
+            "crc_with_probes": crc_with_probes,
             "client_count": len(candidate["clients"]),
             "worldlines": list(WORLDLINES),
             "sha3": digest,

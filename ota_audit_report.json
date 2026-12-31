@@ -10,13 +10,21 @@
     "sum_loss": 0.0,
     "threshold": 0.3
   },
+  "crc_with_probes": {
+    "R_hat_CRC": 0.142857,
+    "gate_pass": true,
+    "hard_failures": 0,
+    "n_calibration": 6,
+    "sum_loss": 0.0,
+    "threshold": 0.3
+  },
   "engine": "r1-gemini-ota / ViNext v14.2 MUSE-SOVEREIGN",
   "events": [
     {
-      "classification": "SNAPSHOT",
+      "classification": "AST",
       "event": "YDLP_EXTRACT",
       "loss": 0.0,
-      "source": "/home/user/r1-gemini-ota/scripts/data/ytdlp_clients_snapshot.json"
+      "source": "https://api.github.com/repos/yt-dlp/yt-dlp/contents/yt_dlp/extractor/youtube/_base.py"
     },
     {
       "classification": "VALID",
@@ -48,16 +56,17 @@
       "loss": 0.0
     }
   ],
-  "generated_at": "2026-12-31T08:33:08+00:00",
+  "generated_at": "2026-12-31T08:39:58+00:00",
   "hard_failures": 0,
   "healed_hash_mismatch": false,
-  "parser_mode": "SNAPSHOT",
+  "parser_mode": "AST",
+  "probe_deferred": false,
   "probe_mode": "disabled",
   "restored_from_backup": false,
-  "runtime_seconds": 0.001,
+  "runtime_seconds": 0.428,
   "sha3": "bd2a62fd6286406551a285b152505cd69b5fdcb4154db0ec8c6689e8df9ab1b7",
   "sha3_file": "youtube-config.json.sha3",
-  "source": "/home/user/r1-gemini-ota/scripts/data/ytdlp_clients_snapshot.json",
+  "source": "https://api.github.com/repos/yt-dlp/yt-dlp/contents/yt_dlp/extractor/youtube/_base.py",
   "updated_at": "2026-12-31",
   "version": "2026.12.31-1",
   "worldlines": [
