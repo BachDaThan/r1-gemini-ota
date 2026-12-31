@@ -67,20 +67,24 @@ REQUIRED_CLIENT_KEYS = frozenset(
         "prefer_hls",
     }
 )
-WORLDLINES = (
-    "VISIONOS",
-    "IOS",
-    "ANDROID_VR",
-    "MUTATION_EXPLORER",
+CLIENT_ORDER = (
+    "VISIONOS",       # #1 — Apple Vision Pro, HLS .m3u8 primary
+    "WEB_SAFARI",     # #2 — Safari macOS/iOS, HLS .m3u8 secondary
+    "IOS",            # #3 — native mobile HLS fallback
+    "ANDROID_VR",     # #4 — native mobile HLS fallback
+    "MUTATION_EXPLORER",  # #5 — minor+1 mutation HLS fallback
 )
+WORLDLINES = CLIENT_ORDER
 WORLDLINE_CLIENT_NUM = {
     "VISIONOS": "101",
+    "WEB_SAFARI": "1",
     "IOS": "5",
     "ANDROID_VR": "28",
     "MUTATION_EXPLORER": "5",
 }
 YTDLP_SOURCE_KEY = {
     "VISIONOS": "visionos",
+    "WEB_SAFARI": "web_safari",
     "IOS": "ios",
     "ANDROID_VR": "android_vr",
 }
@@ -196,6 +200,64 @@ DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SEMVER_RE = re.compile(r"^\d+(?:\.\d+){1,3}$")
 
 
+def enforce_hls_invariants(cfg: Any) -> dict[str, Any]:
+    """Root-cause immunity against M4A/itag-140 throttle regressions.
+
+    Every sync cycle forces ``prefer_hls: true`` on 100% of clients and locks
+    the canonical priority order so YouTube HLS ``.m3u8`` is always selected
+    before any monolithic progressive/audio-only stream.
+    """
+    if not isinstance(cfg, dict):
+        raise HardFailure("HLS invariant: config root must be an object")
+    result = copy.deepcopy(cfg)
+    clients = result.get("clients")
+    if not isinstance(clients, list):
+        raise HardFailure("HLS invariant: clients must be a list")
+    by_name: dict[str, dict[str, Any]] = {}
+    for client in clients:
+        if not isinstance(client, dict) or not isinstance(client.get("client_name"), str):
+            raise HardFailure("HLS invariant: every client needs a string client_name")
+        name = client["client_name"]
+        if name in by_name:
+            raise HardFailure(f"HLS invariant: duplicate client_name {name}")
+        by_name[name] = client
+    missing = set(CLIENT_ORDER) - set(by_name)
+    if missing:
+        raise HardFailure(f"HLS invariant: missing clients {sorted(missing)}")
+    for name in CLIENT_ORDER:
+        entry = by_name[name]
+        entry["prefer_hls"] = True
+        if name in ("VISIONOS", "ANDROID_VR"):
+            entry["needs_visitor_data"] = True
+    result["clients"] = [by_name[name] for name in CLIENT_ORDER]
+    return result
+
+
+def check_hls_invariants(cfg: Any) -> list[str]:
+    """Fail-Closed structural gate used by engine, tests and both CI stages."""
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("clients"), list):
+        return ["HLS invariant: config must be an object with a clients list"]
+    errors: list[str] = []
+    names = [
+        c.get("client_name") if isinstance(c, dict) else None
+        for c in cfg["clients"]
+    ]
+    if names != list(CLIENT_ORDER):
+        errors.append(f"client priority must be {' -> '.join(CLIENT_ORDER)}, got {names}")
+    if names[:2] != ["VISIONOS", "WEB_SAFARI"]:
+        errors.append("first two clients must be VISIONOS -> WEB_SAFARI")
+    for client in cfg["clients"]:
+        if not isinstance(client, dict):
+            continue
+        name = client.get("client_name", "?")
+        if client.get("prefer_hls") is not True:
+            errors.append(f"{name}.prefer_hls must be true")
+    vision = next((c for c in cfg["clients"] if isinstance(c, dict) and c.get("client_name") == "VISIONOS"), None)
+    if vision and vision.get("needs_visitor_data") is not True:
+        errors.append("VISIONOS.needs_visitor_data must be true")
+    return errors
+
+
 def validate_schema(cfg: Any, *, strict_keys: bool = True) -> list[str]:
     errors: list[str] = []
     if not isinstance(cfg, dict):
@@ -267,11 +329,13 @@ def validate_schema(cfg: Any, *, strict_keys: bool = True) -> list[str]:
             f"clients must be exactly {sorted(WORLDLINES)}, got {sorted(by_name)}"
         )
     vision = by_name.get("VISIONOS")
-    if vision:
-        if vision.get("device_model") != "RealityDevice14,1":
-            errors.append("VISIONOS.device_model must be RealityDevice14,1")
-        if vision.get("prefer_hls") is not True:
-            errors.append("VISIONOS.prefer_hls must be true")
+    if vision and vision.get("device_model") != "RealityDevice14,1":
+        errors.append("VISIONOS.device_model must be RealityDevice14,1")
+    safari = by_name.get("WEB_SAFARI")
+    if safari:
+        ua = safari.get("user_agent", "")
+        if not isinstance(ua, str) or "Safari/" not in ua or "AppleWebKit/" not in ua:
+            errors.append("WEB_SAFARI.user_agent must be a standard Safari UA")
     if by_name.get("IOS") and by_name["IOS"].get("device_model") != "iPhone16,2":
         errors.append("IOS.device_model must be iPhone16,2")
     vr = by_name.get("ANDROID_VR")
@@ -291,6 +355,7 @@ def validate_schema(cfg: Any, *, strict_keys: bool = True) -> list[str]:
         mut_ua = (by_name.get("MUTATION_EXPLORER") or {}).get("user_agent", "")
         if ios_ua.replace(ios_ver, mut_ver) != mut_ua:
             errors.append("MUTATION_EXPLORER.user_agent must match its client_version")
+    errors.extend(check_hls_invariants(cfg))
     return errors
 
 
@@ -378,11 +443,14 @@ def fetch_innertube_key(timeout: float = 2.0) -> str | None:
 
 def probe_client(client: dict[str, Any], api_key: str, timeout: float = 2.5) -> dict[str, Any]:
     """Live youtubei/v1/player probe; failures are classified, never fatal."""
+    probe_client_name = {"MUTATION_EXPLORER": "IOS", "WEB_SAFARI": "WEB"}.get(
+        client["client_name"], client["client_name"]
+    )
     payload = {
         "videoId": PROBE_VIDEO_ID,
         "context": {
             "client": {
-                "clientName": client["client_name"].replace("MUTATION_EXPLORER", "IOS"),
+                "clientName": probe_client_name,
                 "clientVersion": client["client_version"],
                 "clientScreen": "DEFAULT",
                 "deviceMake": client["device_make"],
@@ -649,6 +717,11 @@ def build_config(
             value = entry.get(SNAKE_TO_CAMEL.get(key, key))
         return str(value if value is not None else default)
 
+    def upstream_hls(worldline: str) -> bool:
+        """Read upstream hint if present; invariant gate forces it to True."""
+        entry = extracted.get(YTDLP_SOURCE_KEY[worldline], {})
+        return bool(entry.get("prefer_hls", True))
+
     vision = {
         "client_name": "VISIONOS",
         "client_version": field("client_version", "VISIONOS", "1.02"),
@@ -663,8 +736,28 @@ def build_config(
         "device_model": "RealityDevice14,1",
         "os_name": field("os_name", "VISIONOS", "visionOS"),
         "os_version": field("os_version", "VISIONOS", "26.5.23O471"),
+        "needs_visitor_data": True,
+        "prefer_hls": upstream_hls("VISIONOS"),
+    }
+    safari_ua = field(
+        "user_agent",
+        "VISIONOS",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+    )
+    if not safari_ua.endswith(",gzip(gfe)"):
+        safari_ua += ",gzip(gfe)"
+    web_safari = {
+        "client_name": "WEB_SAFARI",
+        "client_version": field("client_version", "WEB_SAFARI", "2.20260708.00.00"),
+        "client_num": WORLDLINE_CLIENT_NUM["WEB_SAFARI"],
+        "user_agent": safari_ua,
+        "device_make": field("device_make", "WEB_SAFARI", "Apple"),
+        "device_model": "Macintosh",
+        "os_name": field("os_name", "WEB_SAFARI", "macOS"),
+        "os_version": "15.7.3",
         "needs_visitor_data": False,
-        "prefer_hls": True,
+        "prefer_hls": upstream_hls("WEB_SAFARI"),
     }
     ios = {
         "client_name": "IOS",
@@ -680,7 +773,7 @@ def build_config(
         "os_name": field("os_name", "IOS", "iPhone"),
         "os_version": field("os_version", "IOS", "18.3.2.22D82"),
         "needs_visitor_data": False,
-        "prefer_hls": False,
+        "prefer_hls": upstream_hls("IOS"),
     }
     vr = {
         "client_name": "ANDROID_VR",
@@ -697,7 +790,7 @@ def build_config(
         "os_name": field("os_name", "ANDROID_VR", "Android"),
         "os_version": field("os_version", "ANDROID_VR", "12L"),
         "needs_visitor_data": True,
-        "prefer_hls": False,
+        "prefer_hls": upstream_hls("ANDROID_VR"),
     }
     prev_mut = None
     if previous:
@@ -723,20 +816,21 @@ def build_config(
         "os_name": ios["os_name"],
         "os_version": ios["os_version"],
         "needs_visitor_data": False,
-        "prefer_hls": False,
+        "prefer_hls": upstream_hls("IOS"),
     }
-    clients = [vision, ios, vr, mutation]
-    if previous is not None and previous.get("clients") == clients and previous.get("fallback_piped") == []:
-        # Idempotent: no payload change => no version churn / no spurious PR.
-        return copy.deepcopy(previous)
-    return {
+    candidate = {
         "version": next_version(
             previous.get("version") if previous else None, today
         ),
         "updated_at": today,
-        "clients": clients,
+        "clients": [vision, web_safari, ios, vr, mutation],
         "fallback_piped": [],
     }
+    candidate = enforce_hls_invariants(candidate)
+    if previous is not None and previous.get("clients") == candidate["clients"] and previous.get("fallback_piped") == []:
+        # Idempotent: no payload change => no version churn / no spurious PR.
+        return enforce_hls_invariants(previous)
+    return candidate
 
 
 # ---------------------------------------------------------------------------
@@ -801,6 +895,18 @@ def load_config_or_restore(root: Path) -> tuple[dict[str, Any] | None, bool, boo
     if backup is None:
         if not cfg_exists:
             return None, False, False
+        # Legacy schema migration: keep the prior version monotonic so an
+        # upgrade from the old non-HLS config produces YYYY.MM.DD-(N+1).
+        try:
+            legacy = json.loads(read_text(cfg_path))
+            if (
+                isinstance(legacy, dict)
+                and isinstance(legacy.get("version"), str)
+                and VERSION_RE.match(legacy["version"])
+            ):
+                return {"version": legacy["version"]}, False, False
+        except (ValueError, OSError):
+            pass
         raise HardFailure("youtube-config.json is corrupt and last-good backup is unavailable")
     write_atomic(cfg_path, canonical_json(backup))
     write_atomic(sha_path, sha3_hex(canonical_json(backup).encode("utf-8")) + "\n")
@@ -850,6 +956,8 @@ def verify_artifacts(root: Path) -> dict[str, Any]:
         "version": cfg["version"],
         "sha3": digest,
         "clients": len(cfg["clients"]),
+        "client_order": [c["client_name"] for c in cfg["clients"]],
+        "hls_invariants": "LOCKED",
         "R_hat_CRC": crc.get("R_hat_CRC"),
         "hard_failures": crc.get("hard_failures"),
         "security_shield": "PASS",
@@ -980,6 +1088,14 @@ def run(args: argparse.Namespace) -> int:
             )
         events.append(
             {
+                "event": "HLS_INVARIANT",
+                "classification": "LOCKED",
+                "order": list(CLIENT_ORDER),
+                "loss": 0.0,
+            }
+        )
+        events.append(
+            {
                 "event": "SECURITY_SHIELD",
                 "classification": "CLEAN",
                 "loss": 0.0,
@@ -1024,6 +1140,8 @@ def run(args: argparse.Namespace) -> int:
             "probe_mode": probe_mode,
             "probe_deferred": probe_deferred,
             "crc_with_probes": crc_with_probes,
+            "hls_invariants": "LOCKED",
+            "client_order": [c["client_name"] for c in candidate["clients"]],
             "client_count": len(candidate["clients"]),
             "worldlines": list(WORLDLINES),
             "sha3": digest,
