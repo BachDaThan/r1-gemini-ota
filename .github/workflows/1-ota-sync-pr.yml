@@ -1,0 +1,79 @@
+name: "1 · OTA Sync (PR)"
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: ota-sync-pr
+  cancel-in-progress: true
+
+jobs:
+  sync-pr:
+    name: "Tier 1 — Fetch, Mutate & Open PR"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GH_PAT || github.token }}
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Hidden Edge-Case Suite (4 Black Swans)
+        run: python3 -m unittest discover -s tests -v
+
+      - name: OTA Immortal Engine
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_PAT || github.token }}
+          OTA_OPEN_ISSUE: "1"
+        run: python3 scripts/ota_immortal_engine.py
+
+      - name: Verify SHA3-256 + Security Shield
+        run: |
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, "scripts")
+          import ota_immortal_engine as eng
+          print("[SHIELD] PASS", eng.verify_artifacts(eng.ROOT))
+          PY
+
+      - name: Push isolated branch & open Pull Request
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet -- youtube-config.json; then
+            echo "[OTA] Config unchanged; no PR required."
+            exit 0
+          fi
+          VERSION="$(python3 -c 'import json;print(json.load(open("youtube-config.json"))["version"])')"
+          git add youtube-config.json youtube-config.json.sha3 .youtube-config.last-good.json ota_audit_report.json
+          git commit -m "chore(ota): sync r1-gemini-standalone clients ${VERSION}"
+          git push -f origin HEAD:ota-auto-sync
+          STATE="$(gh pr view ota-auto-sync --json state --jq .state 2>/dev/null || true)"
+          if [ "$STATE" = "OPEN" ]; then
+            echo "[OTA] PR from ota-auto-sync already open."
+          else
+            gh pr create --base main --head ota-auto-sync \
+              --title "[OTA-AUTO] Sync YouTube clients ${VERSION}" \
+              --body "Automated R1 Immortal OTA sync. Gate: 4 Black-Swan tests, schema, SHA3-256, Security Shield, CRC <= 0.30." \
+              --label ota-auto-merge || \
+            gh pr create --base main --head ota-auto-sync \
+              --title "[OTA-AUTO] Sync YouTube clients ${VERSION}" \
+              --body "Automated R1 Immortal OTA sync. Gate: 4 Black-Swan tests, schema, SHA3-256, Security Shield, CRC <= 0.30."
+          fi
